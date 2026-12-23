@@ -3142,6 +3142,10 @@ magpie.plugin("library", (ctx) => {
     sum.disabled = biliSetBusy || !target;
     if (!target) sum.title = t("Choose a model first");
     row(t("Summarize with a fast model"), pick, sum);
+    // targets magpie no longer serves (provider off, model unpicked) are
+    // kept while this is off and dropped when it is switched on (#11221)
+    if (s.staleTargets?.length) list.append(el("p", "lib-rtk-note lib-rtk-err lib-bili-stale",
+      t("These summary models are no longer served and will be dropped when this is switched on: {models}", { models: s.staleTargets.join(", ") })));
     const nudge = toggle(s.nudge, t("Fold only when nudged"), (v) => biliChange({ nudge: v }));
     nudge.disabled = biliSetBusy;
     row(t("Fold only when nudged"), nudge);
@@ -3200,7 +3204,8 @@ magpie.plugin("library", (ctx) => {
     try {
       biliSet = await api("library/bili/settings", c);
       if ("philosophy" in c) biliPhil = null;
-      status(biliSet.reloaded
+      if (biliSet.droppedTargets?.length) status(t("Dropped summary models that are no longer served: {models}", { models: biliSet.droppedTargets.join(", ") }), "warn", 10000);
+      else status(biliSet.reloaded
         ? t("Saved — the running billion-context uses it now")
         : biliSet.running
           ? t("Saved — billion-context didn't reload it; restart the agent to use it")
