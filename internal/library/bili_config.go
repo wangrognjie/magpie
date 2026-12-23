@@ -201,13 +201,32 @@ func putBili(text string, kept *backups) (bool, error) {
 	return wrote, nil
 }
 
+// RekeyBili puts the key magpie's recipe is sent with into bili's store
+// again, when billion-context.json has magpie's recipe: after a key was
+// asked of this computer's callers, or no longer was, which changes it
+// (biliKey).
+func RekeyBili() error {
+	biliCfgMu.Lock()
+	defer biliCfgMu.Unlock()
+	text, there, err := biliText(BiliConfigFile())
+	if err != nil || !there {
+		return err
+	}
+	if r, ok := biliParse(text); !ok || !biliOurs(r) {
+		return nil
+	}
+	return biliKey()
+}
+
 // biliKey puts the key magpie's recipe is sent with into bili's private
 // store, the way bili writes it: under the store's lock file, a 0600 file
 // renamed in, every other entry as it was. Magpie's gateway takes any key
-// from this computer, so the key only says who is asking.
+// from this computer, so the key says who is asking, unless a key is asked
+// of this computer's callers too (gateway.KeyHere): then it is the local
+// key, which says it as well (gateway.OwnKeyFor).
 func biliKey() error {
 	p := biliCredFile()
-	want := gateway.TokenFor(biliRecipeAgent)
+	want := gateway.OwnKeyFor(biliRecipeAgent)
 	have, err := readBiliCreds(p)
 	if err != nil {
 		return err
@@ -338,6 +357,13 @@ type BiliSettings struct {
 	// ("recipe/model")
 	Summary bool     `json:"summary"`
 	Targets []string `json:"targets"`
+	// StaleTargets are Targets magpie no longer serves (their provider
+	// switched off, their model no longer picked, or a recipe the file
+	// no longer has): switching the summary on drops them, switching it
+	// off keeps them, so turning it back on needs no re-pick of the rest
+	StaleTargets []string `json:"staleTargets,omitempty"`
+	// DroppedTargets are the stale targets this change dropped
+	DroppedTargets []string `json:"droppedTargets,omitempty"`
 	// Recipes are the "recipe/model" a target can be from the file's own
 	// recipes, magpie's left out
 	Recipes []string `json:"recipes"`
@@ -354,6 +380,19 @@ type BiliSettings struct {
 	Reloaded int `json:"reloaded,omitempty"`
 	Running  int `json:"running,omitempty"`
 }
+
+// biliGatewayBudget is the external-summary budget magpie writes when the
+// first summary target is a model its gateway serves and the file has no
+// budget. bili's own (src/external-summary-settings.ts) gives each target
+// 25s and the batch 50s, and its summary call doesn't stream, so nothing
+// arrives until the whole summary is written: a free reasoning model
+// (OpenCode Zen's Hy4 flash Free, 百威 on Discord) timed out at 25s on
+// every compress, and with one target there was nothing to fall through
+// to. The gateway itself may hold a busy or rate-limited model's request
+// for a provider's patience (60s, provider.PatienceDefault) before it
+// answers, so a target gets two minutes and the batch, whose ranges
+// share it, four. bili sizes its tool bridges' wait to totalTimeoutMs.
+var biliGatewayBudget = map[string]any{"totalTimeoutMs": 240_000, "targetTimeoutMs": 120_000}
 
 // BiliGrowthDefault is bili's nudge step when none is set.
 const BiliGrowthDefault = 50000
@@ -401,7 +440,43 @@ func biliSettingsOf(p, text string) *BiliSettings {
 		return true
 	})
 	slices.Sort(s.Recipes)
+	s.StaleTargets = biliStaleTargets(s.Targets, s.Recipes)
 	return s
+}
+
+// biliServedModels is the models a summary target may name through
+// magpie's recipe: the picker's own set (servedModels in the GUI), the
+// routing groups and every ready provider's picked models. A provider
+// switched off, or a model no longer picked, is not in it. A variable
+// so tests can name the served set without a provider.
+var biliServedModels = func() map[string]bool {
+	served := map[string]bool{}
+	for _, e := range provider.Served() {
+		if e.Group != "" || e.Provider != nil && e.Provider.Ready() && !e.Provider.DecideOnly() {
+			served[e.ID] = true
+		}
+	}
+	return served
+}
+
+// biliStaleTargets are the targets that would only fail now: a magpie
+// target whose model magpie no longer serves, or a recipe target the
+// file no longer declares. They are kept while the summary is off (so
+// switching it back on needs no re-pick) and dropped when it is
+// switched on, rather than bili trying each in turn and failing.
+func biliStaleTargets(targets, recipes []string) []string {
+	var stale []string
+	served := biliServedModels()
+	for _, t := range targets {
+		if model, ok := strings.CutPrefix(t, biliRecipe+"/"); ok {
+			if !served[model] {
+				stale = append(stale, t)
+			}
+		} else if !slices.Contains(recipes, t) {
+			stale = append(stale, t)
+		}
+	}
+	return stale
 }
 
 // BiliChange is a change to the settings BiliSettings shows; a nil field
@@ -432,24 +507,25 @@ type BiliChange struct {
 func SetBiliSettings(c BiliChange) (*BiliSettings, error) {
 	biliCfgMu.Lock()
 	p := BiliConfigFile()
-	text, err := setBiliSettings(p, c)
+	text, dropped, err := setBiliSettings(p, c)
 	biliCfgMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	s := biliSettingsOf(p, text)
+	s.DroppedTargets = dropped
 	s.Reloaded, s.Running = biliReload()
 	return s, nil
 }
 
-func setBiliSettings(p string, c BiliChange) (string, error) {
+func setBiliSettings(p string, c BiliChange) (string, []string, error) {
 	text, _, err := biliText(p)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	r, ok := biliParse(text)
 	if !ok {
-		return "", errors.New("billion-context.json isn't JSON billion-context can read, so magpie leaves it alone: " + p)
+		return "", nil, errors.New("billion-context.json isn't JSON billion-context can read, so magpie leaves it alone: " + p)
 	}
 	var set []edit.KV
 	var del []string
@@ -458,7 +534,7 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 		case g == 0:
 			del = append(del, "compress.nudgeGrowthTokens")
 		case g < 1000 || g > 10_000_000:
-			return "", errors.New("the nudge step is a number of tokens from 1,000 to 10,000,000")
+			return "", nil, errors.New("the nudge step is a number of tokens from 1,000 to 10,000,000")
 		default:
 			set = append(set, edit.KV{Path: "compress.nudgeGrowthTokens", Value: g})
 		}
@@ -480,11 +556,11 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 	if c.Model != nil {
 		m := strings.TrimSpace(*c.Model)
 		if m == "" || strings.ContainsAny(m, "\x00\n\r\t") {
-			return "", errors.New("no model given")
+			return "", nil, errors.New("no model given")
 		}
 		rp := r.Get("providers." + biliRecipe)
 		if rp.Exists() && !biliOurs(r) {
-			return "", errors.New(`billion-context.json has a provider of yours named "magpie", so magpie can't add its own there`)
+			return "", nil, errors.New(`billion-context.json has a provider of yours named "magpie", so magpie can't add its own there`)
 		}
 		entry := rp.Get("models." + gjson.Escape(m))
 		model := map[string]any{}
@@ -515,7 +591,7 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 	} else if c.Target != nil {
 		target = strings.TrimSpace(*c.Target)
 		if !slices.Contains(biliSettingsOf(p, text).Recipes, target) {
-			return "", fmt.Errorf("billion-context.json has no model %q", target)
+			return "", nil, fmt.Errorf("billion-context.json has no model %q", target)
 		}
 	}
 	if biliOurs(r) {
@@ -540,9 +616,41 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 		}
 		set = append(set, edit.KV{Path: "compress.externalSummary.targets", Value: targets})
 	}
+	if (key || biliOurs(r)) && len(targets) > 0 && strings.HasPrefix(targets[0], biliRecipe+"/") &&
+		!r.Get("compress.externalSummary.budget").Exists() {
+		// a summary sent to the gateway gets the time a gateway model
+		// takes, not bili's 25s: see biliGatewayBudget. A budget in the
+		// file, any of its keys, is the user's and stays as written
+		set = append(set, edit.KV{Path: "compress.externalSummary.budget", Value: biliGatewayBudget})
+	}
+	var dropped []string
+	if c.Summary != nil && *c.Summary {
+		// Switching on is when stale targets would start failing: drop
+		// the ones magpie no longer serves (provider off, model no
+		// longer picked) or whose recipe the file lost, and magpie's
+		// own model entries for them. Switching off drops nothing, so
+		// the picked models are still there when it is switched back on.
+		recipes := biliSettingsOf(p, text).Recipes
+		stale := biliStaleTargets(targets, recipes)
+		if target != "" {
+			stale = slices.DeleteFunc(stale, func(t string) bool { return t == target })
+		}
+		if len(stale) > 0 {
+			dropped = stale
+			targets = slices.DeleteFunc(targets, func(t string) bool { return slices.Contains(stale, t) })
+			set = append(set, edit.KV{Path: "compress.externalSummary.targets", Value: targets})
+			if biliOurs(r) {
+				for _, t := range stale {
+					if model, ok := strings.CutPrefix(t, biliRecipe+"/"); ok {
+						del = append(del, "providers."+biliRecipe+".models."+gjson.Escape(model))
+					}
+				}
+			}
+		}
+	}
 	if c.Summary != nil {
 		if *c.Summary && len(targets) == 0 {
-			return "", errors.New("pick the model summaries are written with first")
+			return "", nil, errors.New("pick the model summaries are written with first")
 		}
 		set = append(set, edit.KV{Path: "compress.externalSummary.enabled", Value: *c.Summary})
 	}
@@ -564,24 +672,24 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 	// a key taken out of nothing changes nothing; PatchJSON would refuse it
 	del = slices.DeleteFunc(del, func(k string) bool { return !r.Get(k).Exists() })
 	if len(set) == 0 && len(del) == 0 {
-		return text, nil
+		return text, dropped, nil
 	}
 	out, err := edit.PatchJSON([]byte(text), set, del)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", p, err)
+		return "", nil, fmt.Errorf("%s: %w", p, err)
 	}
 	if key {
 		if err := biliKey(); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if !bytes.Equal(out, []byte(text)) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := edit.WriteAtomic(p, out); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return string(out), nil
+	return string(out), dropped, nil
 }
